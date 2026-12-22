@@ -3,11 +3,11 @@
 Two groups of numbers:
   * normal classification metrics at one point in time (accuracy, precision, recall, F1, MCC, AUC, ...)
     -> reuses calculate_metrics / binary_view from your metrics.py, plus a few extras
-  * continual-learning metrics over time (average accuracy, forgetting, backward transfer)"""
+  * continual-learning metrics over time (average accuracy, forgetting, backward transfer)
+Accuracy is reported per EXPERIENCE (paintings, anime, ...) and per SOURCE folder (real_artbench, ai_ld_artbench, ...)."""
 import numpy as np
 import torch
-from sklearn.metrics import (balanced_accuracy_score, log_loss, precision_recall_fscore_support,
-                             roc_auc_score)
+from sklearn.metrics import balanced_accuracy_score, log_loss, precision_recall_fscore_support, roc_auc_score
 
 from cl_common import config as cfg
 from cl_common.data import make_loader, seen_test_dataset
@@ -50,32 +50,26 @@ def expected_calibration_error(probs, labels, bins=15):
 
 
 def evaluate_seen(model, k):
-    """Test the model on every class seen up to experience k (0-based) and compute all metrics.
-    Predictions are made among the classes seen so far (a class that was never trained cannot be predicted)."""
-    names = ["real"] + cfg.GENERATORS[:k + 1]
-    cols = [cfg.CLASS_TO_IDX[n] for n in names]
-    new_index = {old: new for new, old in enumerate(cols)}
-
-    probs, labels = predict_probs(model, make_loader(seen_test_dataset(k), train=False))
-    probs = probs[:, cols]
-    probs = probs / probs.sum(1, keepdims=True)
-    labels = np.array([new_index[int(v)] for v in labels])
+    """Test the model on every source of every experience learned so far (0..k) and compute all metrics."""
+    names = cfg.seen_sources(k)                                  # source folders, first-seen order
+    dataset = seen_test_dataset(k)
+    probs, labels = predict_probs(model, make_loader(dataset, train=False))   # loader keeps the dataset order
+    src = np.array([names.index(s) for _, _, s in dataset.items])
     preds = probs.argmax(1)
-    n = len(names)
 
-    m, cm, report = calculate_metrics(labels, preds, probs, names)           # accuracy, P/R/F1, kappa, MCC, AUC
-    b, is_ai, ai_score = binary_view(labels, probs, names, "multiclass")     # real-vs-AI view
-    prec, rec, f1, support = precision_recall_fscore_support(labels, preds, labels=list(range(n)), zero_division=0)
+    m, cm, report = calculate_metrics(labels, preds, probs, cfg.CLASS_NAMES)
+    b, is_ai, ai_score = binary_view(src, probs, names, "binary")
+    per_source = b.pop("per_source_accuracy")                    # real folders: called real | AI folders: called AI
+    prec, rec, f1, support = precision_recall_fscore_support(labels, preds, labels=[0, 1], zero_division=0)
 
     m["precision_macro"] = float(np.mean(prec))
     m["recall_macro"] = float(np.mean(rec))
     m["balanced_accuracy"] = float(balanced_accuracy_score(labels, preds))
-    m["top2_accuracy"] = float((np.argsort(-probs, 1)[:, :2] == labels[:, None]).any(1).mean()) if n > 2 else 1.0
-    m["log_loss"] = float(log_loss(labels, probs, labels=list(range(n))))
+    m["log_loss"] = float(log_loss(labels, probs, labels=[0, 1]))
     m["ece"] = expected_calibration_error(probs, labels)
 
     per_class = {}
-    for i, name in enumerate(names):
+    for i, name in enumerate(cfg.CLASS_NAMES):
         try:
             auc = float(roc_auc_score(labels == i, probs[:, i]))
         except ValueError:
@@ -83,41 +77,43 @@ def evaluate_seen(model, k):
         per_class[name] = {"precision": float(prec[i]), "recall": float(rec[i]), "f1": float(f1[i]),
                            "auc": auc, "support": int(support[i])}
 
-    per_source = b.pop("per_source_accuracy")
+    exp_acc = {}                                                 # accuracy on the test images of each experience
+    for j, ename in enumerate(cfg.experience_names()[:k + 1]):
+        in_exp = np.isin(src, [names.index(s) for s in cfg.sources_of(j)])
+        exp_acc[ename] = float((preds[in_exp] == labels[in_exp]).mean())
+
     return {
-        "acc": {name: float(rec[i]) for i, name in enumerate(names)},    # 6-way accuracy per class (= recall)
-        "ai_det": per_source,                                            # real-vs-AI accuracy per class
-        "avg_acc": float(np.mean(rec)),                                  # every seen class counts equally
-        "avg_ai_det": float(np.mean(list(per_source.values()))),
+        "acc": exp_acc,                                          # per experience (the CL accuracy matrix)
+        "acc_source": per_source,                                # per source folder
+        "avg_acc": float(np.mean(list(exp_acc.values()))),       # every experience counts equally
         "macro_f1": float(m["macro_f1"]),
         "detailed": {"classification": {k_: float(v) for k_, v in m.items()},
                      "real_vs_ai": {k_: float(v) for k_, v in b.items()},
                      "per_class": per_class},
-        "report": report, "cm": cm, "names": names,                      # kept in memory only (plots / text report)
+        "report": report, "cm": cm, "names": list(cfg.CLASS_NAMES),     # kept in memory only (plots / text report)
         "labels": labels, "preds": preds, "probs": probs, "is_ai": is_ai, "ai_score": ai_score,
     }
 
 
 # ----------------------------------------------------------------------------- CL metrics
-# acc_matrix[t][name] = accuracy on class `name` after experience t.  (generator j is learned in experience j)
+# acc_matrix[t][name] = accuracy on experience `name` after learning experience t.
 def forgetting(acc_matrix, t):
-    """Average over the generators learned before experience t of
-       (best accuracy it ever had) - (accuracy now)."""
+    """Average over the experiences learned before t of (best accuracy it ever had) - (accuracy now)."""
     if t == 0:
         return None
     drops = []
-    for j, gen in enumerate(cfg.GENERATORS[:t]):
-        best = max(acc_matrix[s][gen] for s in range(j, t))
-        drops.append(best - acc_matrix[t][gen])
+    for j, name in enumerate(cfg.experience_names()[:t]):
+        best = max(acc_matrix[s][name] for s in range(j, t))
+        drops.append(best - acc_matrix[t][name])
     return float(np.mean(drops))
 
 
 def backward_transfer(acc_matrix, t):
-    """Average over old generators of (accuracy now) - (accuracy right after learning it).
-    Negative = learning new generators hurt the old ones."""
+    """Average over old experiences of (accuracy now) - (accuracy right after learning it).
+    Negative = learning new experiences hurt the old ones."""
     if t == 0:
         return None
-    return float(np.mean([acc_matrix[t][g] - acc_matrix[j][g] for j, g in enumerate(cfg.GENERATORS[:t])]))
+    return float(np.mean([acc_matrix[t][n] - acc_matrix[j][n] for j, n in enumerate(cfg.experience_names()[:t])]))
 
 
 def average_incremental_accuracy(avg_acc_list):
@@ -126,43 +122,46 @@ def average_incremental_accuracy(avg_acc_list):
 
 
 # ----------------------------------------------------------------------------- printing
-def print_table(title, matrix, key):
-    names = ["real"] + cfg.GENERATORS[:len(matrix)]
-    head = f"{'':12s}" + "".join(f"{'after E' + str(t + 1):>10s}" for t in range(len(matrix)))
+def print_table(title, matrix, key, names):
+    head = f"{'':20s}" + "".join(f"{'after E' + str(t + 1):>10s}" for t in range(len(matrix)))
     lines = [title, head]
     for n in names:
         row = "".join(f"{matrix[t][key][n] * 100:9.1f}%" if n in matrix[t][key] else f"{'-':>10s}"
                       for t in range(len(matrix)))
-        lines.append(f"{n:12s}{row}")
-    avg = "".join(f"{m['avg_' + key] * 100:9.1f}%" for m in matrix)
-    lines.append(f"{'AVERAGE':12s}{avg}")
+        lines.append(f"{n:20s}{row}")
+    avg = "".join(f"{np.mean(list(m[key].values())) * 100:9.1f}%" for m in matrix)
+    lines.append(f"{'AVERAGE':20s}{avg}")
     text = "\n".join(lines)
     print(text)
     return text
 
 
 def format_final_report(h, summary):
-    """Plain-text report of the last evaluation: every metric + per-class table."""
+    """Plain-text report of the last evaluation: every metric + per-class and per-source tables."""
     c, b = h["detailed"]["classification"], h["detailed"]["real_vs_ai"]
     pct = lambda v: f"{v * 100:6.2f}%"
     nan = float("nan")
     lines = [
-        f"CLASSIFICATION ({len(h['names'])} classes: {', '.join(h['names'])})",
-        f"  accuracy {pct(c['accuracy'])} | balanced accuracy {pct(c['balanced_accuracy'])} | top-2 accuracy {pct(c['top2_accuracy'])}",
+        "HUMAN-DRAWN (real) vs AI-GENERATED - all sources seen so far",
+        f"  accuracy {pct(c['accuracy'])} | balanced accuracy {pct(c['balanced_accuracy'])}",
         f"  precision: macro {pct(c['precision_macro'])}, weighted {pct(c['precision'])}",
         f"  recall:    macro {pct(c['recall_macro'])}, weighted {pct(c['recall'])}",
         f"  F1:        macro {pct(c['macro_f1'])}, weighted {pct(c['f1'])}",
-        f"  MCC {c['mcc']:.4f} | Cohen kappa {c['kappa']:.4f} | ROC-AUC (macro one-vs-rest) {c['roc_auc']:.4f}",
+        f"  MCC {c['mcc']:.4f} | Cohen kappa {c['kappa']:.4f} | ROC-AUC {c['roc_auc']:.4f}",
         f"  log loss {c['log_loss']:.4f} | calibration error (ECE) {c['ece']:.4f}",
         "",
-        "REAL vs AI-GENERATED",
-        f"  accuracy {pct(b['accuracy'])} | precision {pct(b['precision_ai'])} | recall (AI caught) {pct(b['recall_ai'])} | "
-        f"real recall {pct(b['real_recall'])} | F1 {pct(b['f1_ai'])}",
-        f"  ROC-AUC {b.get('roc_auc', nan):.4f} | average precision {b.get('avg_precision', nan):.4f} | EER {b.get('eer', nan):.4f}",
+        "AI DETECTION DETAIL",
+        f"  AI precision {pct(b['precision_ai'])} | AI recall {pct(b['recall_ai'])} | human-drawn recall {pct(b['real_recall'])} | "
+        f"AI F1 {pct(b['f1_ai'])}",
+        f"  average precision {b.get('avg_precision', nan):.4f} | EER {b.get('eer', nan):.4f}",
+        "",
+        "PER SOURCE (real folders: called real | AI folders: called AI)",
+    ] + [f"  {n:20s}{pct(a)}" for n, a in h["acc_source"].items()] + [
         "",
         "PER CLASS", h["report"],
         "CONTINUAL LEARNING",
-        f"  final average accuracy {pct(summary['final_avg_acc'])} | average incremental accuracy {pct(summary['avg_incremental_acc'])}",
+        f"  final average accuracy over experiences {pct(summary['final_avg_acc'])} | "
+        f"average incremental accuracy {pct(summary['avg_incremental_acc'])}",
     ]
     if summary["final_forgetting"] is not None:
         lines.append(f"  forgetting {summary['final_forgetting'] * 100:.2f} points | "
@@ -171,7 +170,8 @@ def format_final_report(h, summary):
 
 
 def print_experience_line(h, k):
-    c, b = h["detailed"]["classification"], h["detailed"]["real_vs_ai"]
-    print(f"  -> after E{k + 1}: average accuracy {h['avg_acc'] * 100:.1f}% | macro-F1 {c['macro_f1'] * 100:.1f}% | "
-          f"MCC {c['mcc']:.3f} | AUC {c['roc_auc']:.3f} | real-vs-AI acc {b['accuracy'] * 100:.1f}% (AUC {b.get('roc_auc', float('nan')):.3f})")
-    print("     per class: " + ", ".join(f"{n} {a * 100:.1f}%" for n, a in h["acc"].items()))
+    c = h["detailed"]["classification"]
+    print(f"  -> after E{k + 1} ({cfg.experience_names()[k]}): average accuracy {h['avg_acc'] * 100:.1f}% | "
+          f"accuracy {c['accuracy'] * 100:.1f}% | macro-F1 {c['macro_f1'] * 100:.1f}% | MCC {c['mcc']:.3f} | AUC {c['roc_auc']:.3f}")
+    print("     per experience: " + ", ".join(f"{n} {a * 100:.1f}%" for n, a in h["acc"].items()))
+    print("     per source:     " + ", ".join(f"{n} {a * 100:.1f}%" for n, a in h["acc_source"].items()))

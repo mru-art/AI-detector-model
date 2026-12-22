@@ -8,6 +8,8 @@ from PIL import Image, ImageFile, ImageFilter
 from torch.utils.data import DataLoader, Dataset
 from torchvision import transforms as T
 
+from labels import is_real_source
+
 ImageFile.LOAD_TRUNCATED_IMAGES = True  # don't crash on a half-written file
 
 IMG_EXT = {".jpg", ".jpeg", ".png", ".webp", ".bmp", ".tif", ".tiff"}
@@ -90,41 +92,80 @@ def build_transform(preprocess, size, train, tta=False, jpeg_prob=0.0, blur_prob
 # --------------------------------------------------------------------------
 # dataset
 # --------------------------------------------------------------------------
+class DatasetError(Exception):
+    """A problem with the dataset folder that the user can fix (shown as a plain message, no traceback)."""
+
+
 def find_split_dir(root, split):
     for name in SPLIT_DIRS[split]:
         p = os.path.join(root, name)
         if os.path.isdir(p):
             return p
-    raise FileNotFoundError(
-        f"Could not find a '{SPLIT_DIRS[split][0]}' folder inside '{root}'. "
-        f"Expected layout: {root}/train|validation|test/<real|dalle3|midjourney|sd21|sd3|sdxl>/")
+    raise DatasetError(
+        f"Could not find a '{SPLIT_DIRS[split][0]}' folder inside '{root}'.\n"
+        f"Expected layout:  {root}/train|validation|test/<source folders>/\n"
+        f"where every folder whose name starts with 'real' holds human-drawn art (e.g. real_wikiart) and every other "
+        f"folder holds AI art (e.g. ai_sdxl).")
 
 
 def scan_split(split_dir):
-    """-> sorted source-class names, list of (path, source_idx)"""
+    """-> sorted source-class names, list of (path, source_idx).  Images in sub-folders of a source folder count too."""
     names = sorted(d.name for d in os.scandir(split_dir) if d.is_dir())
     if not names:
-        raise FileNotFoundError(f"No class sub-folders in {split_dir}")
+        raise DatasetError(f"No source sub-folders (real_..., ai_...) found in {split_dir}")
     samples = []
     for idx, name in enumerate(names):
-        with os.scandir(os.path.join(split_dir, name)) as it:
-            files = sorted(e.path for e in it
-                           if e.is_file() and os.path.splitext(e.name)[1].lower() in IMG_EXT)
-        samples += [(f, idx) for f in files]
+        files = []
+        for root, _dirs, fnames in os.walk(os.path.join(split_dir, name)):
+            files += [os.path.join(root, f) for f in fnames if os.path.splitext(f)[1].lower() in IMG_EXT]
+        samples += [(f, idx) for f in sorted(files)]
     return names, samples
 
 
-class DefactifyDataset(Dataset):
+def is_real_folder(name):
+    """Human-made art lives in folders called real, real_wikiart, real_anime, ... ; everything else is AI."""
+    return is_real_source(name)
+
+
+def inspect_domain(root, available_domains=None):
+    """Check a domain folder (datasets/<domain>) BEFORE anything expensive starts.
+    Returns {"sources": [...], "counts": {split: {source: n_images}}} or raises DatasetError with a plain message."""
+    if not os.path.isdir(root):
+        hint = f"\nDomains found next to it: {', '.join(available_domains)}" if available_domains else ""
+        raise DatasetError(f"Domain folder not found: {root}\n"
+                           f"Create it and put train/, validation/ and test/ inside (see datasets/README.md).{hint}")
+    counts, names_per_split = {}, {}
+    for split in SPLIT_DIRS:
+        names, samples = scan_split(find_split_dir(root, split))
+        per_source = np.bincount([s for _, s in samples], minlength=len(names)) if samples else np.zeros(len(names), int)
+        counts[split] = {n: int(c) for n, c in zip(names, per_source)}
+        names_per_split[split] = names
+        empty = [n for n, c in counts[split].items() if c == 0]
+        if empty:
+            raise DatasetError(f"[{split}] these source folders contain no images: {empty}  ({root})")
+        if not any(is_real_folder(n) for n in names) or all(is_real_folder(n) for n in names):
+            raise DatasetError(f"[{split}] needs at least one human-drawn folder (name starts with 'real') AND at least "
+                               f"one AI folder; found: {names}  ({root})")
+    first = names_per_split["train"]
+    for split in ("val", "test"):
+        if names_per_split[split] != first:
+            raise DatasetError(f"The source folders of '{split}' {names_per_split[split]} differ from those of 'train' "
+                               f"{first}. Every source folder must exist in train/, validation/ and test/ ({root}).")
+    return {"sources": first, "counts": counts}
+
+
+class ArtDataset(Dataset):
     """Returns (image_tensor, label, source_idx).
-    source_idx always indexes the 6 generator folders (used for per-generator reporting);
-    label is the training target (== source_idx for multiclass, 0/1 for binary)."""
+    source_idx always indexes the source folders (used for per-source reporting);
+    label is the training target (== source_idx for multiclass, 0 = real / 1 = AI for binary)."""
 
     def __init__(self, root, split, task, transform, max_per_class=0, seed=42):
         self.split, self.task, self.transform = split, task, transform
         self.source_names, samples = scan_split(find_split_dir(root, split))
-        self.real_idx = next((i for i, n in enumerate(self.source_names) if n.lower() == "real"), None)
-        if task == "binary" and self.real_idx is None:
-            raise ValueError("Binary task needs a 'real' folder")
+        self.real_ids = [i for i, n in enumerate(self.source_names) if is_real_folder(n)]
+        if not self.real_ids or len(self.real_ids) == len(self.source_names):
+            raise DatasetError("Need at least one folder starting with 'real' (human art) and at least one AI folder; "
+                               f"found folders: {self.source_names}")
 
         if max_per_class > 0:
             rng = random.Random(seed)
@@ -138,8 +179,8 @@ class DefactifyDataset(Dataset):
         self.paths = [p for p, _ in samples]
         self.source_targets = np.array([s for _, s in samples], dtype=np.int64)
         if task == "binary":
-            self.targets = (self.source_targets != self.real_idx).astype(np.int64)
-            self.class_names = ["real", "ai_generated"]
+            self.targets = (~np.isin(self.source_targets, self.real_ids)).astype(np.int64)
+            self.class_names = ["real", "ai_generated"]   # real = human-drawn
         else:
             self.targets = self.source_targets.copy()
             self.class_names = list(self.source_names)
@@ -173,7 +214,7 @@ class DefactifyDataset(Dataset):
 def make_loader(cfg, split, train, tta=False):
     transform = build_transform(cfg.preprocess, cfg.image_size, train, tta=tta,
                                 jpeg_prob=cfg.jpeg_prob, blur_prob=cfg.blur_prob)
-    ds = DefactifyDataset(cfg.data_dir, split, cfg.task, transform, cfg.max_per_class, cfg.seed)
+    ds = ArtDataset(cfg.data_dir, split, cfg.task, transform, cfg.max_per_class, cfg.seed)   # cfg.data_dir = datasets/<domain>
     nw = cfg.num_workers
     if not train and nw > 1:
         nw = max(1, nw // 2)  # evaluation loaders get half the workers: train workers stay alive, so total RAM matters

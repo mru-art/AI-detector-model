@@ -1,4 +1,5 @@
 import numpy as np
+from labels import is_real_source
 from sklearn.metrics import (accuracy_score, average_precision_score, classification_report,
                              cohen_kappa_score, confusion_matrix, f1_score, matthews_corrcoef,
                              precision_score, recall_score, roc_auc_score, roc_curve)
@@ -32,9 +33,9 @@ def calculate_metrics(y_true, y_pred, y_probs, class_names):
 def binary_view(source_targets, probs, source_names, task, thr=0.5):
     """Real-vs-AI view of the predictions, whatever the training task was.
     Also returns the detection rate for every individual generator."""
-    real_idx = next(i for i, n in enumerate(source_names) if n.lower() == "real")
-    is_ai = (source_targets != real_idx).astype(int)
-    ai_score = probs[:, 1] if task == "binary" else 1.0 - probs[:, real_idx]
+    real_ids = [i for i, n in enumerate(source_names) if is_real_source(n)]   # real, real_wikiart, ...
+    is_ai = (~np.isin(source_targets, real_ids)).astype(int)
+    ai_score = probs[:, 1] if task == "binary" else 1.0 - probs[:, real_ids].sum(axis=1)
     pred_ai = (ai_score >= thr).astype(int)
 
     out = {
@@ -56,6 +57,6 @@ def binary_view(source_targets, probs, source_names, task, thr=0.5):
         sel = source_targets == i
         if sel.any():
             # real: fraction correctly called real; generators: fraction correctly called AI
-            per_source[name] = float((pred_ai[sel] == (0 if i == real_idx else 1)).mean())
+            per_source[name] = float((pred_ai[sel] == (0 if i in real_ids else 1)).mean())
     out["per_source_accuracy"] = per_source
     return out, is_ai, ai_score

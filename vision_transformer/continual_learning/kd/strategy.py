@@ -1,10 +1,10 @@
-"""KD (Knowledge Distillation, a.k.a. LwF): before learning a new generator, freeze a copy of the model
-as a TEACHER. While the student learns the new images, it must also keep giving the same answers
-as the teacher about the OLD classes:
+"""KD (Knowledge Distillation, a.k.a. LwF): before learning a new experience (e.g. a new art domain), freeze a copy
+of the model as a TEACHER. While the student learns the new images, it must also keep giving the same answers
+as the teacher (its real-vs-AI probabilities):
 
-        loss = cross_entropy(new labels) + KD_LAMBDA * KL(teacher's old-class answer || student's old-class answer)
+        loss = cross_entropy(labels) + KD_LAMBDA * KL(teacher's answer || student's answer)
 
-Only the old classes' scores are compared, so this never fights against learning the new generator."""
+The teacher's answers on the NEW images carry what the model already knew, so this limits how far the model drifts."""
 import copy
 
 import torch
@@ -35,7 +35,7 @@ class KD(Strategy):
         return loss + cfg.KD_LAMBDA * kd
 
     def after_experience(self, model, dataset):
-        self.old_classes = sorted(set(self.old_classes) | {label for _, label in dataset.items})
+        self.old_classes = sorted(set(self.old_classes) | {item[1] for item in dataset.items})
         self.teacher = copy.deepcopy(model).eval()          # frozen snapshot = the teacher for the next experience
         for p in self.teacher.parameters():
             p.requires_grad = False

@@ -1,5 +1,5 @@
-"""Updates EVERY trained method with the new generator(s) you added to cl_common/config.py,
-then rebuilds the comparison. (To update just one method use <method>/add_generator.py.)"""
+"""Updates EVERY trained method with the new experience(s) you appended to EXPERIENCES in cl_common/config.py,
+then rebuilds the comparison. (To update just one method use <method>/add_experience.py.)"""
 import gc
 import os
 import sys
@@ -9,14 +9,14 @@ sys.path[:0] = [ROOT, os.path.dirname(ROOT)]
 
 import torch
 
-from cl_common.runner import CLError, add_generator
+from cl_common.runner import CLError, add_experience
 from run_all.compare import compare_results
 from run_all.methods import METHODS
 
 if __name__ == "__main__":
     for name, method in METHODS:
         try:
-            add_generator(method(), name)
+            add_experience(method(), name)
         except CLError as e:
             print(f"\n[{name}] skipped: {e}")
         gc.collect()

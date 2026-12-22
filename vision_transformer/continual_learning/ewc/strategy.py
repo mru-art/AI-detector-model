@@ -4,7 +4,7 @@ the next experience we punish moving the important weights away from where they 
 
         loss = cross_entropy + EWC_LAMBDA / 2 * sum( importance * (weight - old_weight)^2 )
 
-Important weights are held in place, unimportant weights are free to learn the new generator."""
+Important weights are held in place, unimportant weights are free to learn the new experience."""
 import random
 
 import torch

@@ -1,6 +1,6 @@
 """Data for continual learning.
-Experience k = all 'real' images + all images of generator k, taken straight from the original
-dataset folder (nothing is copied). Labels always use the one global mapping in config.py."""
+Experience k = the source folders of one domain (datasets/<domain>/, see config.EXPERIENCES): human-drawn + AI, taken
+straight from the dataset folder (nothing is copied). A source is written "<domain>/<folder>". Labels: 0 = human-drawn ('real...' folders), 1 = AI-generated."""
 import os
 import random
 
@@ -11,19 +11,23 @@ from cl_common import config as cfg
 from dataset import IMG_EXT, build_transform, find_split_dir   # your existing code (transforms etc.)
 
 
-def list_images(split, class_name):
-    """All image paths of one class in one split (optionally capped by MAX_PER_CLASS)."""
-    folder = os.path.join(find_split_dir(cfg.DATA_DIR, split), class_name)
-    paths = sorted(e.path for e in os.scandir(folder)
-                   if e.is_file() and os.path.splitext(e.name)[1].lower() in IMG_EXT)
-    if cfg.MAX_PER_CLASS > 0:
-        paths = random.Random(cfg.SEED).sample(paths, min(cfg.MAX_PER_CLASS, len(paths)))
+def list_images(split, source):
+    """All image paths of one source folder ("<domain>/<folder>") in one split (optionally capped by MAX_PER_SOURCE)."""
+    domain, folder_name = source.split("/", 1)
+    folder = os.path.join(find_split_dir(os.path.join(cfg.DATASETS_DIR, domain), split), folder_name)
+    if not os.path.isdir(folder):
+        raise FileNotFoundError(f"Missing folder '{folder}'. Every source folder of a domain used in EXPERIENCES must exist "
+                                f"in train/, validation/ and test/ of that domain.")
+    paths = sorted(os.path.join(root, f) for root, _d, files in os.walk(folder) for f in files
+                   if os.path.splitext(f)[1].lower() in IMG_EXT)
+    if cfg.MAX_PER_SOURCE > 0:
+        paths = random.Random(cfg.SEED).sample(paths, min(cfg.MAX_PER_SOURCE, len(paths)))
     return paths
 
 
-def get_items(split, class_names):
-    """List of (image_path, global_label) for the given classes."""
-    return [(p, cfg.CLASS_TO_IDX[c]) for c in class_names for p in list_images(split, c)]
+def get_items(split, sources):
+    """List of (image_path, label, source_folder)."""
+    return [(p, cfg.label_of(s), s) for s in sources for p in list_images(split, s)]
 
 
 class ImageDataset(Dataset):
@@ -41,7 +45,7 @@ class ImageDataset(Dataset):
 
     def __getitem__(self, i):
         for _ in range(5):
-            path, label = self.items[i]
+            path, label, _source = self.items[i]
             try:
                 with Image.open(path) as im:
                     return self.transform(im.convert("RGB")), label
@@ -52,13 +56,18 @@ class ImageDataset(Dataset):
 
 
 def experience_dataset(k):
-    """Training data of experience k (0-based): real + GENERATORS[k]."""
-    return ImageDataset(get_items("train", ["real", cfg.GENERATORS[k]]), train=True)
+    """Training data of experience k (0-based)."""
+    sources = cfg.sources_of(k)
+    labels = {cfg.label_of(s) for s in sources}
+    if labels != {0, 1}:
+        raise ValueError(f"Experience '{cfg.experience_names()[k]}' needs at least one 'real...' folder AND one AI folder, "
+                         f"got {sources}")
+    return ImageDataset(get_items("train", sources), train=True)
 
 
 def seen_test_dataset(k):
-    """Evaluation data after experience k: real + every generator learned so far."""
-    return ImageDataset(get_items(cfg.EVAL_SPLIT, ["real"] + cfg.GENERATORS[:k + 1]), train=False)
+    """Evaluation data after experience k: every source of every experience learned so far."""
+    return ImageDataset(get_items(cfg.EVAL_SPLIT, cfg.seen_sources(k)), train=False)
 
 
 def make_loader(dataset, train):

@@ -15,9 +15,9 @@ from cl_common import config as cfg
 METHODS = ["naive", "replay", "replay_kd", "ewc", "kd"]
 
 # (column title, key in summary, show as percent?)
-COLUMNS = [("accuracy", "final_accuracy", True), ("avg class acc", "final_avg_acc", True),
+COLUMNS = [("accuracy", "final_accuracy", True), ("avg exp. acc", "final_avg_acc", True),
            ("macro-F1", "final_macro_f1", True), ("MCC", "final_mcc", False), ("AUC", "final_roc_auc", False),
-           ("real-vs-AI acc", "final_real_vs_ai_accuracy", True), ("real-vs-AI AUC", "final_real_vs_ai_auc", False),
+           ("AI recall", "final_ai_recall", True), ("human recall", "final_real_recall", True),
            ("avg incr. acc", "avg_incremental_acc", True), ("forgetting", "final_forgetting", True),
            ("bwd transfer", "final_backward_transfer", True)]
 
@@ -54,9 +54,9 @@ def compare_results():
         x = list(range(1, len(r["avg_acc"]) + 1))
         axes[0].plot(x, [a * 100 for a in r["avg_acc"]], marker="o", label=m)
         axes[1].plot(x[1:], [f * 100 for f in r["forgetting"][1:]], marker="o", label=m)
-    axes[0].set_title("Average 6-way accuracy over all classes seen so far")
+    axes[0].set_title("Average accuracy over all experiences seen so far")
     axes[0].set_ylabel("accuracy (%)")
-    axes[1].set_title("Forgetting of old generators (lower is better)")
+    axes[1].set_title("Forgetting of old experiences (lower is better)")
     axes[1].set_ylabel("percentage points")
     for ax in axes:
         ax.set_xlabel("after experience")

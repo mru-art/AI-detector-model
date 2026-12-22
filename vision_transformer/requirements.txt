@@ -1,5 +1,6 @@
-# Install PyTorch FIRST with CUDA support (plain `pip install torch` gives a CPU-only build on Windows):
+# Install PyTorch FIRST with CUDA support (plain `pip install torch` can give a CPU-only build on Windows):
 #   pip install torch torchvision --index-url https://download.pytorch.org/whl/cu124
+# (pick the CUDA version that matches your driver on https://pytorch.org/get-started/locally/)
 # then:  pip install -r requirements.txt
 numpy
 pillow
@@ -8,3 +9,5 @@ matplotlib
 seaborn
 tqdm
 tensorboard
+# only needed for hf_export.py (downloading / filtering Hugging Face datasets):
+datasets

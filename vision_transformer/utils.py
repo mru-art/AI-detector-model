@@ -1,6 +1,8 @@
 import json
 import os
 import random
+from dataclasses import asdict
+from datetime import datetime
 
 import numpy as np
 import torch
@@ -32,16 +34,22 @@ def save_json(obj, path):
         json.dump(obj, f, indent=4, default=conv)
 
 
-def save_checkpoint(path, model, cfg, dataset):
-    """Self-contained checkpoint: weights + everything predict.py / test.py need."""
-    from dataclasses import asdict
-    torch.save({
+def save_checkpoint(path, model, cfg, dataset, extra=None):
+    """Self-contained checkpoint: weights + everything predict.py / evaluate.py need (incl. WHICH DOMAIN it was
+    trained on). Only plain python types are stored besides the weights, so torch.load(weights_only=True) works."""
+    ckpt = {
         "model": model.state_dict(),
-        "class_names": dataset.class_names,
-        "source_names": dataset.source_names,
+        "domain": cfg.domain,
+        "run_name": cfg.run_name,
+        "created": datetime.now().isoformat(timespec="seconds"),
+        "class_names": list(dataset.class_names),
+        "source_names": list(dataset.source_names),
         "task": cfg.task,
         "config": asdict(cfg),
-    }, path)
+    }
+    if extra:
+        ckpt.update(extra)
+    torch.save(ckpt, path)
 
 
 def load_checkpoint(path, device):
@@ -49,10 +57,3 @@ def load_checkpoint(path, device):
     model = create_model(len(ckpt["class_names"]), pretrained=False)
     model.load_state_dict(ckpt["model"])
     return model.to(device).eval(), ckpt
-
-
-def latest_best_model(runs_dir="runs"):
-    cands = [os.path.join(runs_dir, d, "best_model.pth") for d in os.listdir(runs_dir)] \
-        if os.path.isdir(runs_dir) else []
-    cands = [c for c in cands if os.path.isfile(c)]
-    return max(cands, key=os.path.getmtime) if cands else None

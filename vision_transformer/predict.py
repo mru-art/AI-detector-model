@@ -1,13 +1,25 @@
-"""Classify one or more images (or a whole folder) and show how confident the model is.
+"""Is this artwork human-drawn or AI-generated?  Pick the domain model that matches the artwork.
 
-   python predict.py photo.jpg                     newest saved model (continual-learning or offline)
-   python predict.py photo.jpg --choice best       the saved model with the best recorded macro-F1
-   python predict.py folder_with_images            every image in the folder
-   python predict.py photo.jpg --model continual_learning\\results\\replay\\final_model.pth
-   python predict.py --list                        show which saved models were found
-   python predict.py photo.jpg --show              also display the image"""
+   python predict.py art.jpg --domain oil_painting          newest oil_painting model
+   python predict.py art.jpg --domain sketch --choice best  the sketch model with the best recorded macro-F1
+   python predict.py folder_with_images --domain anime      every image in the folder
+   python predict.py art.jpg --model runs/<run>/<run>.pth   one specific model file
+   python predict.py art.jpg --all-domains                  ask every domain's newest model (see the warning below)
+   python predict.py --list                                 show all saved models
+   python predict.py art.jpg --domain anime --show          also display the image
+
+(--domain can be left out when only ONE domain has a trained model.)
+
+Each model only knows its own domain. An oil-painting model judging an anime picture is guessing: use the model of
+the domain the picture belongs to. --all-domains is for when you do not know the domain: only trust the answer of
+the model whose domain matches the picture.
+
+Use it from your own code:
+   from predict import Detector
+   det = Detector("runs/<run>/<run>.pth")      # or Detector.for_domain("oil_painting")
+   result = det.predict(PIL_image)             # dict: verdict, p_ai, confidence, entropy, ...
+"""
 import argparse
-import json
 import math
 import os
 
@@ -17,65 +29,17 @@ from PIL import Image
 
 from config import DEVICE
 from dataset import IMG_EXT, build_transform
+from labels import is_real_source
+from model_registry import domains_with_models, find_models, pick_model, resolve_model
 from utils import load_checkpoint
-
-HERE = os.path.dirname(os.path.abspath(__file__))
-
-
-# ----------------------------------------------------------------------------- finding a saved model
-def _recorded_score(model_path):
-    """macro-F1 stored next to a model (continual-learning metrics.json, or the offline test/val metrics), else None."""
-    folder = os.path.dirname(model_path)
-    for fname, read in (("metrics.json", lambda j: j["summary"]["final_macro_f1"]),
-                        ("test_metrics.json", lambda j: j["classification"]["macro_f1"]),
-                        ("val_metrics.json", lambda j: j["classification"]["macro_f1"])):
-        f = os.path.join(folder, fname)
-        if os.path.isfile(f):
-            try:
-                with open(f) as fh:
-                    return float(read(json.load(fh)))
-            except Exception:
-                continue
-    return None
-
-
-def find_models():
-    """All saved models: continual_learning/results/<method>/final_model.pth and runs/<run>/best_model.pth."""
-    paths = []
-    cl_root = os.path.join(HERE, "continual_learning")
-    for results in ("results", "results_smoke"):          # smoke-test models are only used if there is nothing else
-        folder = os.path.join(cl_root, results)
-        found = [os.path.join(folder, d, "final_model.pth") for d in sorted(os.listdir(folder))] if os.path.isdir(folder) else []
-        found = [p for p in found if os.path.isfile(p)]
-        if found:
-            paths += found
-            break
-    runs = os.path.join(HERE, "runs")
-    if os.path.isdir(runs):
-        paths += [p for p in (os.path.join(runs, d, "best_model.pth") for d in sorted(os.listdir(runs))) if os.path.isfile(p)]
-    return [{"path": p, "mtime": os.path.getmtime(p), "score": _recorded_score(p)} for p in paths]
-
-
-def pick_model(choice):
-    models = find_models()
-    if not models:
-        return None, "no saved model found"
-    if choice == "best":
-        scored = [m for m in models if m["score"] is not None]
-        if scored:
-            m = max(scored, key=lambda m: m["score"])
-            return m["path"], f"best recorded macro-F1 = {m['score'] * 100:.2f}%"
-        print("(no model has recorded metrics -> using the newest one instead)")
-    m = max(models, key=lambda m: m["mtime"])
-    return m["path"], "newest saved model"
 
 
 # ----------------------------------------------------------------------------- confidence numbers
-def analyse(crop_probs, names, real_idx, task):
+def analyse(crop_probs, real_ids, task):
     """crop_probs: [crops, classes] softmax outputs. Returns the final decision + confidence measures."""
     probs = crop_probs.mean(0)
-    p_ai = float(probs[1]) if task == "binary" else float(1.0 - probs[real_idx])
-    crop_ai = crop_probs[:, 1] if task == "binary" else 1.0 - crop_probs[:, real_idx]
+    p_ai = float(probs[1]) if task == "binary" else float(1.0 - probs[real_ids].sum())
+    crop_ai = crop_probs[:, 1] if task == "binary" else 1.0 - crop_probs[:, real_ids].sum(axis=1)
     order = np.argsort(-probs)
     top, second = int(order[0]), int(order[1])
     entropy = float(-(probs * np.log(np.clip(probs, 1e-12, 1))).sum() / math.log(len(probs)))
@@ -93,27 +57,57 @@ def confidence_word(p):
     return "very high" if c >= 0.95 else "high" if c >= 0.85 else "moderate" if c >= 0.70 else "low"
 
 
-def print_result(path, r, names, task):
-    verdict = "AI-GENERATED" if r["p_ai"] >= 0.5 else "REAL"
+class Detector:
+    """One saved model, ready to classify PIL images."""
+
+    def __init__(self, model_path, tta=True, device=None):
+        self.device = torch.device(device or DEVICE)
+        self.path = model_path
+        self.model, ckpt = load_checkpoint(model_path, self.device)
+        self.domain = ckpt.get("domain") or "unknown"
+        self.names, self.task = ckpt["class_names"], ckpt["task"]
+        cfg = ckpt["config"]
+        self.real_ids = [i for i, n in enumerate(self.names) if is_real_source(n)]   # only used by 'multiclass' models
+        self.tta = tta and cfg["preprocess"] == "crop"
+        self.transform = build_transform(cfg["preprocess"], cfg["image_size"], train=False, tta=self.tta)
+
+    @classmethod
+    def for_domain(cls, domain, choice="latest", **kw):
+        return cls(pick_model(domain, choice)[0], **kw)
+
+    @torch.no_grad()
+    def predict(self, img):
+        x = self.transform(img.convert("RGB"))
+        x = x if x.ndim == 4 else x.unsqueeze(0)
+        crop_probs = torch.softmax(self.model(x.to(self.device)).float(), dim=1).cpu().numpy()
+        r = analyse(crop_probs, self.real_ids, self.task)
+        r["verdict"] = "AI-GENERATED" if r["p_ai"] >= 0.5 else "HUMAN-DRAWN (real)"
+        r["confidence"] = confidence_word(r["p_ai"])
+        return r
+
+
+def print_result(path, r, det):
     print(f"{os.path.basename(path)}")
-    print(f"  Verdict:        {verdict}  (P(AI) = {r['p_ai'] * 100:.2f}%, confidence: {confidence_word(r['p_ai'])})")
-    if task == "multiclass":
+    print(f"  Verdict:        {r['verdict']}  (P(AI) = {r['p_ai'] * 100:.2f}%, confidence: {r['confidence']})   "
+          f"[{det.domain} model]")
+    if det.task == "multiclass":
         t, s = r["top"], r["second"]
+        names = det.names
         print(f"  Most likely:    {names[t]} ({r['probs'][t] * 100:.2f}%)   runner-up: {names[s]} ({r['probs'][s] * 100:.2f}%)   "
               f"margin: {r['margin'] * 100:.1f} points")
         print("  Probabilities:  " + " | ".join(f"{names[i]} {r['probs'][i] * 100:.1f}%" for i in r["order"]))
     print(f"  Certainty:      entropy {r['entropy']:.2f} (0 = sure, 1 = clueless)", end="")
     if r["crops"] > 1:
         print(f" | {r['ai_agree']}/{r['crops']} crops agree on real-vs-AI"
-              + (f", {r['source_agree']}/{r['crops']} on the source" if task == "multiclass" else ""))
+              + (f", {r['source_agree']}/{r['crops']} on the source" if det.task == "multiclass" else ""))
     else:
         print()
     notes = []
-    if task == "multiclass" and r["probs"][r["top"]] < 0.6:
+    if det.task == "multiclass" and r["probs"][r["top"]] < 0.6:
         notes.append("the exact source is uncertain - it may come from a generator this model has not learned")
     if r["crops"] > 1 and r["ai_agree"] < r["crops"]:
         notes.append("different parts of the image give different answers")
-    if r["entropy"] >= 0.85:
+    if det.task == "multiclass" and r["entropy"] >= 0.85:
         notes.append("the model is unsure overall (probability is spread over many classes), "
                      "so even the real-vs-AI score is unreliable")
     if max(r["p_ai"], 1 - r["p_ai"]) < 0.7:
@@ -123,7 +117,6 @@ def print_result(path, r, names, task):
     print()
 
 
-# ----------------------------------------------------------------------------- main
 def collect(paths):
     files = []
     for p in paths:
@@ -134,57 +127,68 @@ def collect(paths):
     return files
 
 
+def list_models():
+    models = find_models()
+    if not models:
+        print("No saved models yet. Train one with:  python train.py")
+        return
+    here = os.path.dirname(os.path.abspath(__file__))
+    print(f"{'domain':22s}{'trained (stamp)':18s}{'macro-F1':>10s}   file")
+    for m in sorted(models, key=lambda m: (m["domain"], m["stamp"])):
+        score = "-" if m["score"] is None else f"{m['score'] * 100:.2f}%"
+        print(f"{m['domain']:22s}{m['stamp']:18s}{score:>10s}   {os.path.relpath(m['path'], here)}")
+
+
 def main():
-    ap = argparse.ArgumentParser()
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("paths", nargs="*", help="image file(s) or folder(s)")
-    ap.add_argument("--model", default=None, help="a specific saved model (.pth); overrides --choice")
+    ap.add_argument("--domain", default=None, help="which domain's model to use (e.g. oil_painting)")
+    ap.add_argument("--model", default=None, help="a specific saved model (.pth); overrides --domain")
     ap.add_argument("--choice", choices=["latest", "best"], default="latest",
-                    help="which saved model to use automatically (default: latest)")
+                    help="newest model of the domain (default) or the one with the best recorded macro-F1")
+    ap.add_argument("--all-domains", action="store_true", help="use the newest model of EVERY domain")
     ap.add_argument("--list", action="store_true", help="list the saved models that were found and exit")
     ap.add_argument("--show", action="store_true", help="display each image with its prediction")
     ap.add_argument("--no_tta", action="store_true", help="use one centre crop instead of 5 crops")
     a = ap.parse_args()
 
     if a.list:
-        for m in sorted(find_models(), key=lambda m: -m["mtime"]):
-            score = "no recorded metrics" if m["score"] is None else f"macro-F1 {m['score'] * 100:.2f}%"
-            print(f"{os.path.relpath(m['path'], HERE)}  |  {score}")
-        return
+        return list_models()
 
-    if a.model:
-        model_path, why = a.model, "chosen by --model"
-    else:
-        model_path, why = pick_model(a.choice)
-    if not model_path:
-        raise SystemExit("No saved model found. Train first (train.py or a continual_learning method) "
-                         "or pass --model path\\to\\model.pth")
-    device = torch.device(DEVICE)
-    model, ckpt = load_checkpoint(model_path, device)
-    cfg, names, task = ckpt["config"], ckpt["class_names"], ckpt["task"]
-    real_idx = next(i for i, n in enumerate(ckpt["source_names"]) if n.lower() == "real")
-    tta = (not a.no_tta) and cfg["preprocess"] == "crop"
-    tf = build_transform(cfg["preprocess"], cfg["image_size"], train=False, tta=tta)
-    print(f"Model: {model_path}  ({why})\nClasses: {names} | task: {task} | {'5-crop' if tta else 'single-crop'} prediction\n")
+    try:
+        if a.all_domains:
+            models = find_models()
+            targets = [pick_model(d, a.choice, models)[0] for d in domains_with_models(models)]
+            if not targets:
+                raise LookupError("No saved model found. Train one first (python train.py).")
+            print(f"Using the {a.choice} model of every domain: {len(targets)} models.\n"
+                  "Only the model whose domain matches the artwork is reliable.\n")
+        else:
+            path, why = resolve_model(a.model, a.domain, a.choice)
+            targets = [path]
+            print(f"Model: {path}  ({why})")
+    except LookupError as e:
+        raise SystemExit(f"\n{e}")
 
     paths = collect(a.paths) or [input("Enter image path: ").strip().strip('"')]
-    for path in paths:
-        try:
-            img = Image.open(path).convert("RGB")
-        except Exception as e:
-            print(f"{path}: could not open the image ({e})\n")
-            continue
-        x = tf(img)
-        x = x if x.ndim == 4 else x.unsqueeze(0)
-        with torch.no_grad():
-            crop_probs = torch.softmax(model(x.to(device)).float(), dim=1).cpu().numpy()
-        r = analyse(crop_probs, names, real_idx, task)
-        print_result(path, r, names, task)
-        if a.show:
-            import matplotlib.pyplot as plt
-            plt.imshow(img)
-            plt.title(f"{'AI-GENERATED' if r['p_ai'] >= 0.5 else 'REAL'} - P(AI) {r['p_ai'] * 100:.1f}%")
-            plt.axis("off")
-            plt.show()
+    for target in targets:
+        det = Detector(target, tta=not a.no_tta)
+        print(f"\n--- {det.domain} model | classes: {det.names} | task: {det.task} | "
+              f"{'5-crop' if det.tta else 'single-crop'} prediction ---\n")
+        for path in paths:
+            try:
+                img = Image.open(path).convert("RGB")
+            except Exception as e:
+                print(f"{path}: could not open the image ({e})\n")
+                continue
+            r = det.predict(img)
+            print_result(path, r, det)
+            if a.show:
+                import matplotlib.pyplot as plt
+                plt.imshow(img)
+                plt.title(f"{r['verdict']} - P(AI) {r['p_ai'] * 100:.1f}%  [{det.domain} model]")
+                plt.axis("off")
+                plt.show()
 
 
 if __name__ == "__main__":
