@@ -1,0 +1,14 @@
+# Install PyTorch (CPU build) first:
+#   pip install torch torchvision --index-url https://download.pytorch.org/whl/cpu
+fastapi
+uvicorn[standard]
+python-multipart
+pillow
+numpy
+psutil
+sqlalchemy>=2.0
+alembic
+psycopg[binary]
+argon2-cffi
+itsdangerous
+python-dotenv

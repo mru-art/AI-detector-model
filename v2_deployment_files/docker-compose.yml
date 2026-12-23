@@ -1,0 +1,92 @@
+# S.C.R.A.M: three containers
+#   db       PostgreSQL (data in a named volume, not reachable from outside)
+#   backend  FastAPI + the model (not reachable from outside, only nginx talks to it)
+#   web      nginx: the website + forwards /api to the backend. The ONLY published port.
+#   tailscale  (optional, off by default) makes the site reachable over https from the internet through
+#            Tailscale Funnel, without opening any port on your router. Turn it on with
+#            COMPOSE_PROFILES=public in .env (see docs/PUBLIC_HTTPS_FEDORA.md).
+#
+# Settings come from the file called .env next to this one (copy .env.example).
+
+services:
+  db:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: scram
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
+      POSTGRES_DB: scram
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U scram -d scram"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  backend:
+    build: ./backend
+    restart: unless-stopped
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      DATABASE_URL: postgresql://scram:${POSTGRES_PASSWORD}@db:5432/scram
+      SECRET_KEY: ${SECRET_KEY:?Set SECRET_KEY in .env}
+      COOKIE_SECURE: ${COOKIE_SECURE:-false}
+      SESSION_HOURS: ${SESSION_HOURS:-12}
+      STORE_UPLOADS: ${STORE_UPLOADS:-true}
+      RETENTION_DAYS: ${RETENTION_DAYS:-30}
+      MAX_UPLOAD_MB: ${MAX_UPLOAD_MB:-15}
+      RATE_LIMIT_PER_MIN: ${RATE_LIMIT_PER_MIN:-30}
+      TORCH_THREADS: ${TORCH_THREADS:-0}
+    volumes:
+      # The trained model, read-only. ("z" lets SELinux on Fedora allow the container to read it.)
+      - ./backend/checkpoints:/models:ro,z
+      # Stored uploads survive rebuilds
+      - uploads:/data/uploads
+    expose:
+      - "8000"
+
+  web:
+    build: ./frontend
+    restart: unless-stopped
+    depends_on:
+      - backend
+    ports:
+      # WEB_BIND=127.0.0.1 makes the site reachable only from this computer (use it once the tunnel is on).
+      - "${WEB_BIND:-0.0.0.0}:${WEB_PORT:-8080}:80"
+    networks:
+      default: {}
+
+  tailscale:
+    image: tailscale/tailscale:latest
+    profiles: ["public"]
+    restart: unless-stopped
+    depends_on:
+      - web
+    environment:
+      TS_AUTHKEY: ${TS_AUTHKEY:-}
+      TS_HOSTNAME: ${TS_HOSTNAME:-scram}
+      TS_STATE_DIR: /var/lib/tailscale
+      TS_SERVE_CONFIG: /config/serve.json
+      TS_USERSPACE: "true"
+      TS_AUTH_ONCE: "true"
+    volumes:
+      - tailscale-state:/var/lib/tailscale
+      - ./tailscale:/config:ro,z
+    networks:
+      default:
+        # Fixed address: nginx trusts the visitor-address header only from here (see frontend/nginx.conf)
+        ipv4_address: 172.30.77.10
+
+networks:
+  default:
+    ipam:
+      config:
+        - subnet: 172.30.77.0/24
+
+volumes:
+  pgdata:
+  uploads:
+  tailscale-state:

@@ -1,0 +1,51 @@
+__pycache__/
+*.pth
+backend/storage/uploads/*
+!backend/storage/uploads/.gitkeep
+.env
+node_modules/
+dist/
+.venv/
+*.db
+
+# docker
+/.env
+
+# ---- Secrets: never commit these ----
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+
+# ---- The trained model (about 345 MB: GitHub rejects files over 100 MB) ----
+*.pth
+*.pt
+*.safetensors
+*.onnx
+*.ckpt
+
+# ---- Your data ----
+backend/storage/uploads/*
+!backend/storage/uploads/.gitkeep
+*.db
+*.sqlite3
+# database backups made with pg_dump
+*.sql
+*.sql.gz
+
+# ---- Generated or installed (rebuilt by npm/pip/docker) ----
+node_modules/
+dist/
+.vite/
+.venv/
+venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+
+# ---- Editor and OS clutter ----
+.DS_Store
+.idea/
+.vscode/
+!backend/checkpoints/.gitkeep

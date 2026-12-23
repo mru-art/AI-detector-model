@@ -1,0 +1,132 @@
+@import "tailwindcss";
+
+/* Utilities read the CSS variables below, so one class works in both themes. */
+@theme inline {
+  --color-bg: var(--c-bg);
+  --color-panel: var(--c-panel);
+  --color-raised: var(--c-raised);
+  --color-ink: var(--c-ink);
+  --color-soft: var(--c-soft);
+  --color-line: var(--c-line);
+  --color-accent: var(--c-accent);
+  --color-on-accent: var(--c-on-accent);
+  --color-bad: var(--c-bad);
+  --color-good: var(--c-good);
+  --font-sans: "Bricolage Grotesque", ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif;
+}
+
+/* Light: the original gesso / ultramarine palette */
+:root {
+  color-scheme: light;
+  --c-bg: #e3e6e1;
+  --c-panel: #d3d8d2;
+  --c-raised: #f1f3ef;
+  --c-ink: #15171f;
+  --c-soft: #4a4f5c;
+  --c-line: rgba(21, 23, 31, 0.18);
+  --c-accent: #2236a8;
+  --c-on-accent: #f1f3ef;
+  --c-bad: #a8322d;
+  --c-good: #2b7a6d;
+  --paint-base: #d9d4c4;
+  --grid-line: rgba(21, 23, 31, 0.28);
+}
+
+/* Dark: near-black with an indigo accent */
+:root[data-theme="dark"] {
+  color-scheme: dark;
+  --c-bg: #111218;
+  --c-panel: #191a22;
+  --c-raised: #20212b;
+  --c-ink: #ededf2;
+  --c-soft: #a0a2b0;
+  --c-line: rgba(255, 255, 255, 0.11);
+  --c-accent: #8391ff;
+  --c-on-accent: #0c0d14;
+  --c-bad: #ff6b7f;
+  --c-good: #43dcb2;
+  --paint-base: #171821;
+  --grid-line: rgba(255, 255, 255, 0.2);
+}
+
+html {
+  background: var(--c-bg);
+  color: var(--c-ink);
+  font-family: var(--font-sans);
+  font-optical-sizing: auto;
+  scroll-behavior: smooth;
+  -webkit-font-smoothing: antialiased;
+}
+
+body {
+  margin: 0;
+  min-height: 100svh;
+  background: var(--c-bg);
+  transition: background-color 0.25s ease, color 0.25s ease;
+}
+
+:focus-visible {
+  outline: 3px solid var(--c-accent);
+  outline-offset: 3px;
+}
+
+::selection {
+  background: var(--c-accent);
+  color: var(--c-on-accent);
+}
+
+.prose-copy {
+  line-height: 1.65;
+  max-width: 34rem;
+}
+
+/* Probability scale: human-made on the left, AI on the right */
+.scale-bar {
+  background: linear-gradient(90deg, var(--c-good), var(--c-bad));
+  background: linear-gradient(in oklab 90deg, var(--c-good), var(--c-bad));
+}
+
+/* Shown over the image while the model is working */
+.scan-grid {
+  background-image:
+    linear-gradient(to right, var(--grid-line) 1px, transparent 1px),
+    linear-gradient(to bottom, var(--grid-line) 1px, transparent 1px);
+  background-size: 22px 22px;
+}
+.scan-line {
+  position: absolute;
+  left: 0;
+  right: 0;
+  top: 0;
+  height: 3px;
+  background: linear-gradient(90deg, transparent, var(--c-accent), transparent);
+  box-shadow: 0 0 28px 6px color-mix(in oklab, var(--c-accent) 55%, transparent);
+  animation: scan 1.8s ease-in-out infinite alternate;
+}
+@keyframes scan {
+  from { top: 0; }
+  to { top: calc(100% - 3px); }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  html { scroll-behavior: auto; }
+  body { transition: none; }
+  .scan-line { animation: none; top: 50%; }
+}
+
+/* Chart colours. Validated for contrast and colour-blind separation against the card colour (--c-raised).
+   Class colours: blue = human-made, orange = AI. Server colours: violet and aqua. */
+:root {
+  --viz-human: #257de0;
+  --viz-ai: #f47230;
+  --viz-ops: #6a4ce2;
+  --viz-ops2: #00b894;
+  --viz-axis: rgba(21, 23, 31, 0.38);
+}
+:root[data-theme="dark"] {
+  --viz-human: #338ced;
+  --viz-ai: #e76624;
+  --viz-ops: #9887ef;
+  --viz-ops2: #00a888;
+  --viz-axis: rgba(255, 255, 255, 0.3);
+}
