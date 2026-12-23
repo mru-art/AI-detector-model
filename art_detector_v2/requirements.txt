@@ -1,0 +1,9 @@
+# Install PyTorch + torchvision for your GPU first (pytorch.org), then: pip install -r requirements.txt
+numpy
+pillow
+scikit-learn
+matplotlib
+seaborn
+tqdm
+tensorboard
+pyarrow
